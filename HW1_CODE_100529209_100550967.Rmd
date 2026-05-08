@@ -1,0 +1,874 @@
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+# Part 0: Load libraries and Dataset
+
+## 0.1 Load necessary libraries
+
+```{r message=FALSE, warning=FALSE, paged.print=FALSE}
+library(COUNT)
+library(tidyverse)
+library(tidyr)
+library(dplyr)
+library(ggsci)
+library(readxl)
+library(stringr)
+library(ggplot2)
+library(reshape2)
+library(igraph)
+library(caret)
+library(countrycode)
+library(GGally)
+library(factoextra)
+library(cluster)
+library(mclust)
+library(kernlab)
+library(psych)
+library(ggcorrplot)
+```
+## 0.2 Load the dataset
+```{r}
+#clear the enviornment 
+rm(list=ls())
+
+set.seed(123)
+data(rwm5yr)
+
+data <- rwm5yr
+```
+
+
+# Part 1: Data Preprocessing 
+
+## 1.1: Missing Values 
+```{r}
+# Check for any NA values in the entire dataset
+na_check <- any(is.na(data))
+cat("--- 1a. Missing Value Check ---\n")
+if (na_check) {
+  cat("Result: TRUE. Missing values were found.\n")
+  # (If TRUE, we would add imputation steps here, like in DataPreprocessing.Rmd)
+} else {
+  cat("Result: FALSE. This dataset is complete. No missing value imputation is needed.\n")
+}
+```
+The dataset has no missing values so we will not need to take any action. We will move to the next step.
+
+
+## 1.2 Variable removal and transformation
+
+Firstly we will remove the variable "id" as it is only an identifier and it does not offer any information and we will also remove the variables edlevel1,edlevel2, edlevel3, and edlevel4 as they are redundant information that already exist in the vriable "educ".
+
+Secondly we will transform some of the categorical variables to factors as that is an important step in the regression modelling we will do in the next few steps.  
+```{r}
+data_clean <- data %>%
+  dplyr::select(
+    # Keep these 11 variables:
+    docvis, hospvis, age, hhninc, educ, female,
+    married, kids, outwork, self, year
+  ) %>%
+  mutate(
+    # Convert all categorical/binary variables to factors
+    year    = factor(year),
+    female  = factor(female, labels = c("Male", "Female")),
+    married = factor(married, labels = c("Not Married", "Married")),
+    kids    = factor(kids, labels = c("No Kids", "Has Kids")),
+    outwork = factor(outwork, labels = c("Working", "Out of Work")),
+    self    = factor(self, labels = c("Not Self-Employed", "Self-Employed"))
+  )
+
+
+```
+
+Now the data has been cleaned and removed from any redundancy we can move to the next step.
+
+## 1.3 Outliers handling 
+
+Firstly we have to check the normality (skewedness) of our data so we can decide the method we will use to handle outliers. If the data is signficantly non-normmal we should use the IQR method if not we can use the 3sigma method.
+
+```{r}
+# --- 1. Numerical Check: Skewness ---
+numeric_vars <- c("docvis", "hospvis", "hhninc", "age", "educ")
+skew_values <- skew(data_clean[numeric_vars], na.rm = TRUE)
+cat("\nSkewness Values (A value > 1 or < -1 is highly skewed):\n")
+print(round(skew_values, 2))
+
+```
+We can see that 4 out of 5 of these numerical variables are skewed which means that our data is non-normally distributed.
+
+
+
+```{r}
+# --- 2. Visual Check: Histograms ---
+cat("Generating Histograms for docvis and hhninc...\n")
+hist_docvis_check <- ggplot(data_clean, aes(x = docvis)) +
+  geom_histogram(bins = 30, fill = "blue", alpha = 0.7) +
+  labs(title = "Histogram of 'docvis' (Pre-Outlier Removal)")
+print(hist_docvis_check)
+
+hist_hhninc_check <- ggplot(data_clean, aes(x = hhninc)) +
+  geom_histogram(bins = 30, fill = "green", alpha = 0.7) +
+  labs(title = "Histogram of 'hhninc' (Pre-Outlier Removal)")
+print(hist_hhninc_check)
+
+# --- 3. Visual Check: Q-Q Plots ---
+cat("Generating Q-Q Plots for docvis and hhninc...\n")
+par(mfrow = c(1, 2)) # Show two plots
+qqnorm(data_clean$docvis, main = "Q-Q Plot for 'docvis'")
+qqline(data_clean$docvis, col = "red")
+qqnorm(data_clean$hhninc, main = "Q-Q Plot for 'hhninc'")
+qqline(data_clean$hhninc, col = "red")
+par(mfrow = c(1, 1)) # Reset plot window
+```
+these graphs solidify our findings that the data is non-normal, the histograms are clearly right-skewed. while the Q-Q (quantile-quantile) graphs indicate skewness, that is because the data points are not aligning with the red line.
+
+
+now that we have established which method we want to proceed with we can finally finish the process by removing the outliers.
+```{r}
+# --- 4. Conclusion and Outlier Removal ---
+#Since we concluded that our data is non-normal we can identify the outlliers using IQR methods and then remove them.
+# Define the IQR outlier function
+is_outlier <- function(x) {
+  qnt <- quantile(x, probs = c(0.25, 0.75), na.rm = TRUE)
+  iqr_val <- IQR(x, na.rm = TRUE)
+  lower_bound <- qnt[1] - 1.5 * iqr_val
+  upper_bound <- qnt[2] + 1.5 * iqr_val
+  return(x < lower_bound | x > upper_bound)
+}
+# Create the final, clean data frame
+# We only filter the two skewed variables that are not zero-inflated
+data_final <- data_clean %>%
+  filter(!is_outlier(docvis)) %>%
+  filter(!is_outlier(hhninc))
+
+
+```
+
+### Feature Engineering
+We will add a 2 new features the first is called age Group that is because people of older age are more probable to utilize healthcare rather than younger people who are healthier in the normal case. the new feature will have three values ("Young Adult" for ages 25-39, "Middle-Aged" for ages 40-54, "Older Adult" for ages 55-64). which will be useful for regression.
+The Second will be employment status which will aggregate the values of factor "Self" and "Outwork".
+
+```{r}
+data_final <- data_final %>%
+  mutate(
+    age_group = cut(age, 
+                     breaks = c(24, 39, 54, 65), 
+                     labels = c("Young Adult", "Middle-Aged", "Older Adult")),
+  
+  employment_status = case_when(
+        outwork == "Out of Work"   ~ "Out of Work",
+        self == "Self-Employed"    ~ "Self-Employed",
+        TRUE                       ~ "Salaried-Worker"
+      ) %>% factor() # Convert the new variable to a factor
+    )
+```
+
+
+
+Now the data has been cleaned and readied for use. we have 13 factors and 19485 instances in comparison to our initial 17 factors and 17808 instances.
+
+
+
+
+## The final dataset
+docvis: Number of doctor visits during the year (Range: 0-121).
+
+hospvis: Number of days in the hospital during the year (Range: 0-51).
+
+edlevel: Educational level (Categorical: 1-4).
+
+age: Age of the person (Range: 25-64).
+
+outwork: Employment status (Out of work, Working).
+
+female: Describes Gender (Yes: Female, No: Male).
+
+married: Marital status (Married, Not married).
+
+kids: Has children (1: Has children, 0: No children).
+
+hhninc: Household yearly income (in German Marks).
+
+educ: Years of formal education (Range: 7-18).
+
+self: Self-employment status (1: Self-employed, 0: Not self-employed).
+
+Age_group: Age_Group that instance belongs to ("Young Adult" for ages 25-39, "Middle-Aged" for ages 40-54, "Older Adult" for ages 55-64)
+
+employed_status: employment status of the observation as well as thee type of employment (salaried_worker, outwork)
+
+# Part 2: Data Visualization and Analysis
+
+### We will create a numeric only dataset for the Correlation plots.
+```{r}
+# We must create a new, numeric-only data frame
+data_numeric_final <- data_final %>%
+  dplyr::select(docvis, hospvis, age, hhninc, educ)
+```
+
+```{r}
+# Histogram for 'docvis' (our target variable)
+# Shows the distribution after outlier removal.
+hist_docvis <- ggplot(data_final, aes(x = docvis)) +
+  geom_histogram(binwidth = 1, fill = "blue", alpha = 0.7) +
+  labs(title = "Distribution of Doctor Visits (Outliers Removed)",
+       x = "Doctor Visits", y = "Count") +
+  theme_minimal()
+print(hist_docvis)
+
+# Histogram for 'hhninc' (household income)
+hist_income <- ggplot(data_final, aes(x = hhninc)) +
+  geom_histogram(bins = 30, fill = "green", alpha = 0.7) +
+  labs(title = "Distribution of Household Income (Outliers Removed)",
+       x = "Household Income", y = "Count") +
+  theme_minimal()
+print(hist_income)
+
+```
+For the Docvis plot (first plot in blue) we can see that it is still heavily right-skewed even after removing the outliers. that is because the vast majority did not visit the doctor.
+
+For the second plot we can see that it i much ore smmetric but it also has 2 peaks. the tail to the right of the peaks is longer than the one on the left of them meaning the data is still slightly right skewed.
+
+### 2.2 Boxplots (for Categorical vs. Numeric)
+```{R}
+# Boxplot of Doctor Visits by our new 'age_group' factor
+box_age_group <- ggplot(data_final, aes(x = age_group, y = docvis, fill = age_group)) +
+  geom_boxplot() +
+  labs(title = "Doctor Visits by Age Group",
+       x = "Age Group", y = "Doctor Visits") +
+  theme_minimal() +
+  theme(legend.position = "none")
+print(box_age_group)
+
+# Boxplot of Doctor Visits by our new 'employment_status' factor
+box_employment <- ggplot(data_final, aes(x = employment_status, y = docvis, fill = employment_status)) +
+  geom_boxplot() +
+  labs(title = "Doctor Visits by Employment Status",
+       x = "Employment Status", y = "Doctor Visits") +
+  theme_minimal() +
+  theme(legend.position = "none")
+print(box_employment)
+```
+the first plot shows exactly what we expected the age group factor turns out to be a good predictor of the doctor visits number, as we can see older people tend to visit the doctor more than younger people.
+
+for the second plot we compare the doctor visits between 2 groups of people (salaried workers and unemployed people) we can see that out of work group has higher median doctor visits compared to salaried workers. it is also more varied than the salaried workers group.
+
+### 2.3 Correlation Plot
+```{r}
+# Calculate the correlation matrix
+corr_matrix <- cor(data_numeric_final)
+
+# Create the heatmap
+corr_plot <- ggcorrplot(corr_matrix,
+  method = "square",   # <-- CHANGED FROM "circle" TO "square"
+  type = "lower",      
+  lab = TRUE,          
+  lab_size = 4,
+  colors = c("darkred", "white", "darkgreen")
+) +
+  labs(title = "Correlation of Numeric Variables")
+print(corr_plot)
+```
+Overall the numeric variables lack any strong linear relationship may it be positive or negative.
+We can see that the strongest positive relatonship is betweeb education level and household income but it is not very strong which means that in the mid 80s education level didn't have a strong affect on the income of a person.
+the strongest negative relationship we have is between education level and age. which means the age of a person and their years of education are negatively related (more education = younger person) but that is just a very weak relationship.
+in addition we have some very netural relationships between householdincome and hospvis and age and hhospvis.
+
+
+# Part 3: Regression Models and Resampling Tools
+***Objective***
+The objective is to first build regression models to predict docvis using the features we've engineered.
+Second, we use k-fold cross-validation to get a reliable estimate of how well our model will perform on new, unseen data (its test error). Third, we use the bootstrap method to check the accuracy and statistical significance of our model's coefficients by building confidence intervals.
+
+### 3.1 Resampling and cross-validation
+
+```{r}
+# --- Step 1: Define k and our model formula ---
+k <- 10
+set.seed(123) # For reproducible results
+
+# Define our model formula (using our new features)
+model_formula <- as.formula("docvis ~ . - age - outwork - self")
+
+# --- Step 2: Create the 'folds' (using your form) ---
+# Create a vector of fold IDs (1 to 10)
+fold_ids <- 1:nrow(data_final)
+fold_ids <- as.integer(cut(fold_ids, k, labels = 1:k))
+
+# Shuffle the fold IDs
+ind <- sample(fold_ids, length(fold_ids), replace = FALSE)
+
+# --- Step 3: Loop through each fold ---
+# This will store the MSE from each iteration (not accuracy)
+fold_errors_mse <- rep(0, k)
+
+for (i in 1:k) {
+  # 1. SPLIT DATA
+  # Use your requested form for splitting
+  training <- data_final[ind != i, ]
+  test <- data_final[ind == i, ]
+
+  # 2. FIT MODEL
+  # We fit the model *inside* the loop, only on the 'training' data
+  fit <- lm(model_formula, data = training)
+  
+  # 3. PREDICT
+  # We make predictions on the 'test' data
+  # We do not use type = "class" (that's for classification)
+  myprediction <- predict(fit, newdata = test)
+  
+  # 4. CALCULATE ERROR
+  # We calculate MSE (not accuracy)
+  # We compare our prediction to the real 'docvis' in the test set
+  mse <- mean((myprediction - test$docvis)^2)
+  fold_errors_mse[i] <- mse
+}
+
+# --- Step 4: Calculate Final Average Error ---
+print(paste("MSE for each fold:", round(fold_errors_mse, 4)))
+
+average_mse <- mean(fold_errors_mse)
+average_rmse <- sqrt(average_mse)
+
+print(paste("Average Test MSE (from 10 folds):", round(average_mse, 4)))
+print(paste("Average Test RMSE (from 10 folds):", round(average_rmse, 4)))
+
+
+```
+
+
+
+
+after running the K-fold linear regression model we can see that the average mean squared error for the model is wrong by about 2.41 visits on average. this is not very good but it also backs up our findings from the correlation table that our data is not too related.
+we can also see the fit of our model is 5.4% which is not very good either but that increasingly solidifies the fact that our variables are not very related. in fact they are unrelated so they are not good predictors.
+
+
+### 3.2 Bootstrap
+1. we will create 1000 samples using the bootstrap method
+2. then we will store the coeffecients of each iteration
+3. we will average them and extract our confedince interval using the function boot.ci() from the boot library
+
+
+
+```{r}
+# firstly create the bootstrap function
+
+boot_function <- function(formula, data, indices) {
+  d <- data[indices, ] # This creates the new bootstrap sample
+  fit <- lm(formula, data = d) # Fit the model on the new sample
+  return(coef(fit)) # Return the coefficients
+}
+
+# secondly we run the bootstrap using the same model_formula we used for the k fold cross validation
+
+set.seed(123)
+boot_results <- boot::boot(
+  data = data_final,
+  statistic = boot_function,
+  R = 1000, # 1000 replications
+  formula = model_formula 
+)
+
+# from running the bootstrap we print our CI with confidence 95%
+
+# Get the coefficient names from our model
+final_model <- lm(model_formula, data = data_final)
+original_coeffs <- coef(final_model)
+
+# Loop through and print the CIs for each coefficient
+for (i in 1:length(original_coeffs)) {
+  var_name <- names(original_coeffs)[i]
+    ci <- boot::boot.ci(boot_results, type = "perc", index = i)
+    # Use simple print(paste(...)) as requested
+    print(paste(
+      var_name, 
+      "95% CI:", 
+      round(ci$percent[4], 4), 
+      "to", 
+      round(ci$percent[5], 4)
+    ))
+}
+```
+
+
+***Our takeaways***
+
+hospvis (CI: [0.2224 to 0.4647]): More hospital days = more doctor visits.
+
+hhninc (CI: [-0.0832 to -0.0199]): Higher income = fewer doctor visits.
+
+femaleFemale (CI: [0.3842 to 0.5497]): Females visit the doctor more than males.
+
+marriedMarried (CI: [0.0051 to 0.2085]): Married people visit slightly more.
+
+kidsHas Kids (CI: [-0.3315 to -0.1541]): People with kids visit less.
+
+year1986 & year1987: People in these years visited more than in 1984.
+
+age_group (Middle & Older): Older people visit the doctor significantly more than young adults. (which we say in the boxplots)
+
+employment_status (Salaried & Self-Employed): Both are strongly negative. Both Salaried and Self-Employed people visit the doctor significantly less than the "Out of Work" group, this could be because having work means rthey do not have time to visit the doctor.
+
+the unmentioned variables did not hold any significant information.
+
+
+# Part 4: PCA Principal Component Analysis
+***Objective*** Our objective here is to try and reduce the dimensionality of the dataset by capturing the most of the "story" or the variance in one component which will help us in interpreting and analyzing the data making conclusions much easier to be made and explained.
+
+# 4.1 Running PCA
+
+```{r}
+# we will run the principle component function to our dataset with scaling it because our variables are not very simmilar as age varies more than doctors visit and so on.
+# we must salso center the data to capture the correct variance in each direction
+pca_results <- prcomp(data_numeric_final, center = TRUE, scale. = TRUE)
+#see a quick summary of the data after applying the PCA 
+summary(pca_results)
+```
+
+
+We can see that we have 5 principal components the firs component that captures the most variance captures exactly 27.71% of the total variance followed by the second then third, forth, and fifth.
+
+and although the first component still captures the most variance, all the components capture a close proportion to each other which confirms what we have found in the correlation table that the variables are not so closely related. ths doesn't really simplify the data but rther it packs it into 5 new variables.
+
+# 4.2 How many components to Keep
+
+```{r}
+# Calculate the mean percentage
+mean_variance_pct <- 100 / length(pca_results$sdev) # 100% / 5 variables = 20%
+
+# Now we add our "mean line" at y=20
+scree <- fviz_screeplot(pca_results, 
+                                 addlabels = TRUE,
+                                 title = "PCA Scree Plot (Proportion of Variance)") +
+  geom_hline(yintercept = mean_variance_pct, linetype = "dashed", color = "red") +
+  labs(subtitle = paste("Red line represents the mean variance (", mean_variance_pct, "%)", sep = ""))
+
+# Print the new plot
+print(scree)
+```
+
+
+We should pick the number of components that cover around 70-80% of the variance, we can see that the first 3 components capture exactly 70% so we will stick with only thosee three components. the PCA has reduced our dimensions from 5 to 3.
+
+on the other hand we can use the kaiser method where we choose only the components that cover more than the mean of the variance coverage. in that case we would only keep 2. 
+# 4.3 visualization and interpertations
+```{r}
+#loadings plot
+barplot(pca_results$rotation[, 1], las = 2, col = "darkgreen")
+sum(pca_results$rotation[,1]^2)
+# Contribution to PC1
+contrib_pc1 <- fviz_contrib(pca_results, choice = "var", axes = 1,
+             title = "Contribution of Variables to PC1")
+print(contrib_pc1)
+
+
+
+```
+
+***In the first component*** the variables regarding education, income, and age hold the most contribution towards it, in fact they are the only ones with contribution over the average. the other 3 variables hold close to no contribution as we can see from the loadings. so we can say that the first component represents the socio-economic status of each person.
+
+```{r}
+#loadings plot
+barplot(pca_results$rotation[, 2], las = 2, col = "darkgreen")
+sum(pca_results$rotation[,2]^2)
+# Contribution to PC2
+contrib_pc2 <- fviz_contrib(pca_results, choice = "var", axes = 2,
+             title = "Contribution of Variables to PC2")
+print(contrib_pc2)
+```
+
+
+***In the second component*** this components is heavily contributed to by the Household income, age, and the hospital visits, this is also backed up by thee loadings of this component, we can interpret it as the utilization of the healthcare services based on the economic status.
+
+
+```{r}
+#loadings plot
+barplot(pca_results$rotation[, 3], las = 2, col = "darkgreen")
+sum(pca_results$rotation[,3]^2)
+#contribution to PC3
+contrib_pc3 <- fviz_contrib(pca_results, choice = "var", axes = 3,
+             title = "Contribution of Variables to PC3")
+print(contrib_pc3)
+```
+
+
+***In the third component*** we can see that the age has the biggest positive loadings and the hospital visits have the biggest negative loadings which show a pattern that is not very obvious, this components is heavily contributed to by the age and the hospital visits of each person, hence we can say that this component represents the need for hospitalization with age.
+
+
+#  4.4 Biplot of the contribution of each variable to the components
+```{r}
+biplot_pca <- fviz_pca_var(pca_results,
+  col.var = "contrib", # Color by contribution
+  repel = TRUE,        # Avoid text overlapping
+  title = "PCA - Variables Biplot"
+)
+print(biplot_pca)
+```
+We can see that our socio-economic variables like education and household income are pointing towards a different quadrant than the age and health utilization variables. which confirms our findings in the previous parts that the data is not correlated and is statistically independent. 
+
+# Final remarks
+. PC1 represents the socio-economic status.
+. PC2 represents the health utilization around demographics (age and income)
+. PC3 adds smaller behavioral details.
+
+# Part 5: Factor Analysis
+***Objective***  
+Our goal is to identify a smaller number of latent factors that explain the correlations among our numeric variables.It looks for hidden causes behind observed relationships.
+# 5.1 Prepare the numeric data
+```{r}
+data_fa <- data_numeric_final
+# Inspect correlation matrix to confirm suitability
+cor_matrix <- cor(data_fa)
+print(round(cor_matrix, 2))
+```
+The correlations are very low — mostly between –0.2 and 0.2, except (hhninc) and education (educ) (r ≈ 0.27).This means the numeric variables are almost independent.
+
+# 5.2 Check how many factors to extract
+
+# Method: eigenvalues of the correlation matrix (Kaiser's rule: keep eigenvalues > 1)
+```{r}
+eigen_values <- eigen(cor_matrix)$values
+print(round(eigen_values, 2))
+
+plot(eigen_values, type = "b", pch = 19, col = "blue",
+main = "Eigenvalues from Correlation Matrix",
+xlab = "Factor Number", ylab = "Eigenvalue")
+abline(h = 1, col = "red", lty = 2)
+
+```
+The eigenvalue plot shows that only the first component has an eigenvalue slightly above 1, while the rest are below 1.
+According to Kaiser’s criterion, this says that only one meaningful factor can be extracted from the data.
+The remaining eigenvalues being close to 1 or below 1 implies that the variables share very little common variance — they are mostly independent.
+
+# 5.3 Run the factor analysis
+```{r}
+#2 factors and use varimax rotation for interpretability
+fa_result <- factanal(data_fa, factors = 2, rotation = "varimax")
+print(fa_result)
+```
+In uniquenesses only household income is captured by the factors the rest behave almost independently.
+In factor loadings: 
+Factor 1 is almost entirely defined by household income.
+Factor 2 is mainly defined by age
+Other variables such as doctor visits,hospital visits , and education have very small loadings, showing weak relationships to either factor.
+-Together, the two factors explain only about 32 % of the total variance, so the common-factor structure is weak.
+The **chi-square test** (χ² = 139.76, p < 0.001) rejects the hypothesis that two factors are sufficient, confirming that the model does not fit the data well.
+# 5.4 Visualize factor loadings
+```{r}
+loadings_matrix <- fa_result$loadings[, 1:2]
+
+plot(
+  loadings_matrix[, 1], loadings_matrix[, 2],
+  xlim = c(-1, 1), ylim = c(-1, 1),
+  pch = 19, col = "blue",
+  xlab = "Factor 1", ylab = "Factor 2",
+  main = "Factor Loadings Plot"
+)
+```
+In the graph, we can see that one point is far to the right — this point represents the variable household income.
+Factor 2 goes up and down and is mostly related to age, but the connection is weak.
+The other variables (doctor visits, hospital visits, age, and education) are all grouped near the center, which means they are not strongly linked to either of the two factors.
+
+# 5.5 Communalities
+```{r}
+# The proportion of each variable's variance explained by the retained factors
+
+communalities <- 1 - fa_result$uniquenesses
+communalities_table <- data.frame(
+Variable = names(communalities),
+Communality = round(communalities, 3)
+)
+print(communalities_table)
+
+```
+The table shows how much of each variable is explained by the two factors.
+hhninc has a value of 0.995, meaning it is almost completely explained by the factors.Age has 0.38, so it is partly explained.
+docvis, hospvis, and educ have very low values meaning the factors do not explain them well.
+In simple terms, only income and a bit of age are connected to the factors.
+The other variables are mostly independent.
+This shows that the factor analysis does not fit the data well — there isn’t a strong common pattern among the variables.
+
+# Part 6: Clustering
+the objective here is to group the data into clusters so we can bserve hidden relationships and see how they relate to our previous analysis using PCA and FA. we will use numerous clustering techniques such as K-means, PAM,hierarchical clustering.
+*NOTE* We use a random sample of the data for some of the following parts due the size of the data and the low level of equipment available to us.
+# 6.0 scaling the data
+```{r}
+#we will create a new dataset that contains the scaled elements of our numerical variables.
+data_scaled <- scale(data_numeric_final)
+#due to the size of the data set we will take a random sample to perform the clustering on, else it will take days to finish
+sampled=data_numeric_final %>% sample_n(size=2000,replace=F)
+sampled_scaled=scale(sampled)
+```
+
+# 6.1 K-Means
+
+### 6.1.1 running K-means model
+splits the data into K non overlapping clusters by finding the most central point in each group. we will use that to our advantage by trying to see. one benefit is it is easily interrpertable.
+```{r,cache=TRUE}
+#we use an intial number of clusters = 3
+k=3
+fit = kmeans(data_scaled, centers = k, nstart = 1000, iter.max = 100)
+groups = fit$cluster
+barplot(table(groups), col="darkblue") 
+```
+cluster1 has 2000 observations and cluster 2 has well over 8000 observations while cluster 3 has around 7
+
+### 6.1.2 Interpertation of centers
+```{r, fig.align='center', fig.width=10,cache=TRUE}
+centers=fit$centers
+tidy = cbind(
+  gather(as.data.frame(t(centers)), "cluster", "coor"),
+  var=rep(colnames(centers, k)),
+  size=rep(table(fit$cluster), each=ncol(centers))
+  )
+
+library(ggplot2)
+tidy %>%
+  ggplot(aes(x=cluster, y=coor, fill=cluster)) +
+  geom_col() +
+  facet_wrap(~var) +
+  geom_text(aes(label=size),
+ position=position_stack(1.2))
+```
+
+```{r, fig.align='center', fig.width=10,cache=TRUE}
+centers=fit$centers
+tidy = cbind(
+  gather(as.data.frame(t(centers)), "cluster", "coor"),
+  var=rep(colnames(centers, k)),
+  size=rep(table(fit$cluster), each=ncol(centers))
+  )
+
+library(ggplot2)
+tidy %>%
+  ggplot(aes(x=var, y=coor, fill=var)) +
+  geom_col() +
+  facet_wrap(~cluster) +
+  theme(axis.text.x = element_text(angle=45))
+
+```
+
+The first cluster identifies a group of highly educated, high-income individuals
+
+While the second cluster isolates the youngest individuals in the dataset. this is the group with least doctor visits.
+
+the third cluster here is identifies the older individuals who, as expected, have higher-than-average doctor and hospital visits.
+
+### 6.1.3 Clust plot
+```{r,cache=TRUE}
+#cluster plot of the data in the 2D plane
+
+names = rownames(data_scaled)
+fviz_cluster(fit, data=data_numeric_final, geom=c("point"),
+ ellipse.type = "norm") +
+ theme_minimal() 
+```
+
+We can see that the clusters are heavily overlapped for this initial number of clusters $k$so we should expect that the elbow method would reveal a different result than k=3.
+in addition we can see that cluster three is very spread out as it catches the elderly people which are the extremities of the age variables.
+
+### 6.1.4 SILOHUETTE
+The silhouette value in [-1,1] measures the similarity (cohesion) of a data point to its cluster
+relative to other clusters (separation). 
+
+```{r,cache=TRUE}
+d = dist(data_scaled, method="euclidean") # we use the euclidean distances
+sil = silhouette(groups, d)
+plot(sil, col=1:5, main="", border=NA)
+summary(sil) 
+
+```
+we can see that the width average is closer to 0 so we an say that $k$ equals 3 is not a well chosen number of clusters. that is because it means that the cluster oints are overlapped.
+
+## Optimal number of clusters (Elbow (WSS),GAP and Silhouette)
+We will use this method to finally find our optimal data, the position where it is visibily to be the biggest drop is the $k$ we want to use.
+```{r warning=FALSE, cache=TRUE}
+fviz_nbclust(sampled_scaled,kmeans,method="wss", k.max=10,nstart=1000)+labs(subtitle = "ELbow method (wss)")
+```
+
+```{r warning=FALSE, cache=TRUE}
+fviz_nbclust(sampled_scaled, kmeans, method = "silhouette", k.max = 20, nstart = 1000) 
+```
+
+```{r warning=FALSE, cache=TRUE}
+fviz_nbclust(sampled_scaled, kmeans, method = 'gap_stat', k.max = 10, nstart = 10, nboot = 100) 
+```
+
+
+
+
+
+
+
+
+In the Elbow WSS method here the drops here are pretty smooth the steepest can be seen from k=1 to k=2, although from k=2 to k=3 there is another significant drop but k=2 would offer a better division of our data into 2 groups.
+
+
+while on the other hands the elbow using the silhouette method suggests that we use 6 clusters. with width 0.25 which is still low.
+
+the gap plot shows that the statistic peaks at k=6.
+
+**as a conclusion** The results showed a disagreement. The Elbow and Silhouette methods both strongly indicated that **k=3** is the optimal choice. The Gap Statistic, however, showed a peak at k=6.
+
+We concluded that k=3 is the most robust and defensible choice for two main reasons:
+the interpretability of the clusters as it would be much harder than the 6 clusters choice, and the consensus of the 2 methods.
+
+
+
+
+
+# 6.2: PAM
+We will use the optimal number of clusters we used with k means **k=3**
+```{r,cache=TRUE}
+# run and plot pam
+ pam = eclust(sampled_scaled, FUNcluster="pam", stand = TRUE, k=3,
+ graph = F, nstart=50)
+fviz_cluster(pam, geom="point", main="Clusters with PAM",
+ ellipse.type = "norm", star.plot = TRUE, check_overlap = TRUE)
+
+```
+
+
+Cluster 1 (Blue): This group has high PC1 scores (they are on the far right) but average PC2 scores.
+
+Conclusion: This is the "High Socio-Economic" cluster. These individuals are defined by high education and high income.
+
+Cluster 2 (Green): This group has low PC1 scores (they are on the far left) but average PC2 scores.
+
+Conclusion: This is the "Low Socio-Economic" cluster. These individuals have lower education and lower income.
+
+Cluster 3 (Red): This group is defined by high PC2 scores (they are at the top of the plot). Their PC1 scores are in the middle.
+
+Conclusion: This is the "Older & High-Need" cluster. These individuals are defined by their high age and high hospitalization rates, regardless of their income.
+
+this very clearly representing our findings from the PCA that we have 3 seperate interpertable groups that are a high socio-economic group, a low socio-economic group, and an older, high-need group.
+
+
+```{r,cache=TRUE}
+### Number of groups for pam:
+#With silhouette coefficient:
+fviz_nbclust(sampled_scaled,  cluster::pam, method="silhouette", k.max=10)
+```
+
+The silhouette graph peaks at k=6 but aS WE CAN OBSERVE there is close to no difference between it and between k=3 so for the sake of interpertability we can say that the silhouette suggests that we use $k=3$
+
+```{r,cache=TRUE}
+#With gap statistics: This takes a while as well, be patient
+fviz_nbclust(sampled_scaled, cluster::pam, method="gap_stat", k.max=5)
+```
+
+
+The gap statistic here shows that the highest one is with 5 clusters but as we can observe from the following graph of the elbow it is not a good idea as the withing square distances do not drop significantly at 5 rather the biggest drop is on 3.
+
+```{r,cache=TRUE}
+#With within sum of squares:
+fviz_nbclust(sampled_scaled, cluster::pam, method="wss", k.max=10)
+
+```
+
+
+From the elbow WSS graph we can see that the graph has a drop from k=1 to k=2 and another more significant drop from k=2 to k=3. so we will conclude that the elbow is at k=3.
+
+For the same interpertability reasons we will choose **k=3** groups for PAM meaning we have already made the model for the optimal number of groups.
+
+
+# 6.3: Kernal clustering 
+Let's try with the number of centers suggested by number of groups for pam:
+```{r,cache=TRUE}
+fit.ker = kkmeans(as.matrix(sampled_scaled), centers = 3
+                  , kernel = "rbfdot")
+# Get the centers
+centers(fit.ker)
+# Get the within sum of squares
+withinss(fit.ker)
+# Get the size of the groups
+size(fit.ker)
+object.ker = list(data=sampled, cluster=fit.ker@.Data)
+fviz_cluster(object.ker, geom="point", ellipse=T) 
+#Now with scaled data:
+fit.ker.scaled = kkmeans(sampled_scaled, centers=3)
+object.ker.scaled = list(data=sampled_scaled, cluster=fit.ker.scaled@.Data)
+fviz_cluster(object.ker.scaled, geom="point", ellipse=T)
+```
+
+
+as we can see from the kernal clustering plots above the clusters here are very overlapped and they leavew no room for interpertation so we will leave out kernal clustering from our study.
+
+
+# 6.4: Heirarchal clustering
+
+This algorithm is used to group similar groups into clusters. Each observation starts in its
+own cluster, and clusters are successively merged or split
+```{r warning=FALSE, cache=TRUE}
+#1: Calculate the distance matrix
+# We use our 'data_sample' (the scaled sample)
+dist_matrix <- dist(sampled, method = "euclidean")
+
+#  2: Run Hierarchical Clustering 
+# We use method = "ward.D2", which is a common and robust method
+
+fit_hclust <- hclust(dist_matrix, method = "ward.D2")
+
+# 3: Plot the Dendrogram (Tree Diagram) 
+# We use fviz_dend and cut it at k=3
+dend_plot <- fviz_dend(fit_hclust, k = 3,
+          rect = TRUE, 
+          rect_fill = TRUE, 
+          cex = 0.3,
+          main = "Hierarchical Clustering Dendrogram (k=3)")
+print(dend_plot)
+
+# 4 : Plot as a Phylogenic Tree
+
+phylo_plot <- fviz_dend(fit_hclust, k = 3,
+          type = "phylogenic", # Circular tree plot
+          repel = TRUE, # Avoid label overlap
+          cex = 0.5,
+          main = "Hierarchical Clustering (Phylogenic Plot)")
+print(phylo_plot)
+
+#  5: Get the cluster assignments
+# This "cuts" the tree at k=3 and gives you the cluster ID for each person
+hc_clusters <- cutree(fit_hclust, k = 3)
+print(table(hc_clusters))
+```
+
+
+
+
+as we can see from the tree dendogram this clustering method lacks clear structure and peroper interpertation will prove to be difficult as we can't seem to find any simmilarities between points in the same cluster as they are cluttered all over the graph.
+
+
+so far we couldn't encounter any good separation between clusters using various clustering techiniques which suggests that our data is a continuous spectrum not discrete datapoints that can be grouped into clusters.
+
+we will attempt using probabilistic clustering by using EM which assigns each observation into a group by some probability k.
+
+# 5.6 EM Clustering:
+expectation-Maximization clustering is like `kmeans` but computes probabilities of cluster
+memberships based on probability distributions.
+
+
+***to proceed with this we will use the principal componewnts of our sample to runit, this is to ignore the columns with 0 standard deviation***
+
+```{r em}
+# 1. Use prcomp to center and scale the data.
+#    It automatically ignores zero-variance columns.
+pr_comp <- prcomp(sampled, center = TRUE, scale. = TRUE)
+
+# 2. Run Mclust on the resulting scaled data (pr_comp$x)
+
+res.Mclust = Mclust(pr_comp$x)
+summary(res.Mclust)
+```
+
+
+```{r warning=FALSE}
+head(res.Mclust$z)
+head(res.Mclust$classification)
+fviz_mclust(res.Mclust, what="BIC")
+```
+
+
+
+The 6-cluster Gaussian Mixture Model (GMM) suggests the population is not 3 broad groups, but 6 more specific profiles. This flexible model is superior here because it can find nuanced, overlapping sub-groups that k-means missed. For example, it might be separating "Older, high-use, high-income" from "Older, high-use, low-income" as distinct clusters, whereas k-means just lumped them together. This model successfully captures the complex, "soft" boundaries between different combinations of income (hhinc), age, education (educ), and healthcare utilization (docvis, hospvis).
